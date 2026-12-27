@@ -125,7 +125,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
       - name: Build engine image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: ./engine
           load: true
@@ -139,7 +139,7 @@ jobs:
       - name: Smoke-check engine binary
         run: docker run --rm webhook-engine-engine:ci /app/engine help
       - name: Build orders-service image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: ./services/orders-service
           load: true
@@ -151,7 +151,7 @@ jobs:
           cache-from: type=gha,scope=orders
           cache-to: type=gha,mode=max,scope=orders
       - name: Build ledger-service image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: ./services/ledger-service
           load: true
@@ -220,7 +220,7 @@ jobs:
           echo "short_sha=${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
           echo "version_tag=${GITHUB_REF_NAME//\//-}" >> "$GITHUB_OUTPUT"
       - name: Push engine image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: ./engine
           push: true
@@ -237,7 +237,7 @@ jobs:
           cache-from: type=gha,scope=engine
           cache-to: type=gha,mode=max,scope=engine
       - name: Push orders-service image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: ./services/orders-service
           push: true
@@ -254,7 +254,7 @@ jobs:
           cache-from: type=gha,scope=orders
           cache-to: type=gha,mode=max,scope=orders
       - name: Push ledger-service image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: ./services/ledger-service
           push: true
