@@ -83,7 +83,8 @@ Prerequisites:
 - The external Traced stack running on the `traced_traced` Docker network (API at
   `http://localhost:8080`, console at `http://localhost:8081`; in this environment that is
   `/home/daniel/traced`).
-- Go 1.26 and Python 3.12 for host-side tests/lint (drills only need Python 3 stdlib).
+- Go **1.26.12+** (latest 1.26 patch; CI tracks `1.26.x` and govulncheck gates stdlib fixes)
+  and Python 3.12 for host-side tests/lint (drills only need Python 3 stdlib).
 
 ```bash
 make up                    # creates .env from .env.example, builds, starts 7 services, waits for health
@@ -594,10 +595,10 @@ Check `docker compose config` after changing Compose interpolation.
 
 | Job | What it does |
 |---|---|
-| `engine` | Go format check, `go vet`, `go test -race` against a PostgreSQL 16 service container (full integration suite), uploads coverage artifact. |
+| `engine` | Latest Go 1.26.x patch (`check-latest`), format check, `go vet`, `go test -race` against a PostgreSQL 16 service container (full integration suite), uploads coverage artifact. |
 | `targets` | Python 3.12 + ruff, then pytest for `orders-service` and `ledger-service` against PostgreSQL 16 + Redis 7 service containers (replay across restart, Redis flush fallback, conflict, chaos rollback, concurrent same-key, Redis outage fallback, metrics). |
 | `images` | Buildx builds all three app images (engine, orders, ledger) from official bases; smoke-checks the engine binary; uses GitHub Actions cache. |
-| `security` | `govulncheck`, `pip-audit` on both target requirements files, Trivy filesystem scan (report mode, HIGH/CRITICAL, ignore unfixed). |
+| `security` | Latest Go 1.26.x patch, `govulncheck` (clean: no stdlib/module vulnerabilities), `pip-audit` on both target requirements files, Trivy filesystem scan (report mode, HIGH/CRITICAL, ignore unfixed). |
 | `publish` | On pushes to `main` or tags `v*` only, after all checks pass: logs in to GHCR and pushes `webhook-engine-engine`, `webhook-engine-orders-service`, `webhook-engine-ledger-service` with tags `sha-<12>`, `<branch-or-tag>`, and `latest`. |
 
 The publish job uses `GITHUB_TOKEN` and needs no extra repository secret; package write is
