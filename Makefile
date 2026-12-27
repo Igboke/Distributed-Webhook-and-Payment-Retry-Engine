@@ -10,9 +10,16 @@ PYTHON ?= python3
 TEST_DB_NAME ?= webhook-engine-test-db
 TEST_DATABASE_PORT ?= 55432
 TEST_DATABASE_URL ?= postgres://test:test@127.0.0.1:$(TEST_DATABASE_PORT)/test?sslmode=disable
+PY_TEST_DB_NAME ?= webhook-engine-py-test-db
+PY_TEST_REDIS_NAME ?= webhook-engine-py-test-redis
+PY_TEST_DATABASE_PORT ?= 55433
+PY_TEST_REDIS_PORT ?= 56379
+PY_TEST_DATABASE_URL ?= postgres://test:test@127.0.0.1:$(PY_TEST_DATABASE_PORT)/test?sslmode=disable
+PY_TEST_REDIS_URL ?= redis://127.0.0.1:$(PY_TEST_REDIS_PORT)/0
 
 .DEFAULT_GOAL := help
-.PHONY: help up down logs ps build test test-race test-integration vet \
+.PHONY: help up down logs ps build test test-race test-integration vet fmt-check \
+        test-python lint-python ci loadtest explain metrics openapi \
         simulate-payment simulate-duplicate simulate-chaos simulate-deadletter simulate-lease
 
 help: ## Show available targets
@@ -51,6 +58,47 @@ test-race: ## Run Go unit tests with the race detector
 
 vet: ## Run go vet on the engine
 	cd engine && go vet ./...
+
+fmt-check: ## Check Go formatting (fails if gofmt would change files)
+	@cd engine && files=$$(gofmt -l .); \
+		if [ -n "$$files" ]; then echo "gofmt needed:"; echo "$$files"; exit 1; fi
+
+lint-python: ## Run ruff over the FastAPI target services
+	$(PYTHON) -m ruff check --config services/pyproject.toml services
+
+test-python: ## Run target pytest suites against throwaway Postgres 16 + Redis containers
+	@docker rm -f $(PY_TEST_DB_NAME) $(PY_TEST_REDIS_NAME) >/dev/null 2>&1 || true
+	@docker run -d --rm --name $(PY_TEST_DB_NAME) \
+		-e POSTGRES_USER=test -e POSTGRES_PASSWORD=test -e POSTGRES_DB=test \
+		-p 127.0.0.1:$(PY_TEST_DATABASE_PORT):5432 postgres:16-alpine >/dev/null
+	@docker run -d --rm --name $(PY_TEST_REDIS_NAME) \
+		-p 127.0.0.1:$(PY_TEST_REDIS_PORT):6379 redis:7-alpine redis-server --save "" --appendonly no >/dev/null
+	@trap 'docker rm -f $(PY_TEST_DB_NAME) $(PY_TEST_REDIS_NAME) >/dev/null 2>&1 || true' EXIT; \
+		for i in $$(seq 1 60); do \
+			docker exec $(PY_TEST_DB_NAME) pg_isready -U test -d test >/dev/null 2>&1 && \
+			docker exec $(PY_TEST_REDIS_NAME) redis-cli ping >/dev/null 2>&1 && break; \
+			sleep 0.5; \
+		done; \
+		cd services/orders-service && \
+			TEST_DATABASE_URL='$(PY_TEST_DATABASE_URL)' TEST_REDIS_URL='$(PY_TEST_REDIS_URL)' \
+			$(PYTHON) -m pytest -q && \
+		cd ../ledger-service && \
+			TEST_DATABASE_URL='$(PY_TEST_DATABASE_URL)' TEST_REDIS_URL='$(PY_TEST_REDIS_URL)' \
+			$(PYTHON) -m pytest -q
+
+ci: fmt-check vet test-integration lint-python test-python ## Local CI: Go + Postgres integration + Python target suites
+
+loadtest: ## Run the stdlib load/latency probe (40 signed webhooks at 10/s, then settle)
+	$(PYTHON) scripts/loadtest.py --requests 40 --rate 10 --concurrency 4
+
+explain: ## EXPLAIN ANALYZE the queue claim/stats queries in the running webhook-db
+	$(COMPOSE) exec -T webhook-db sh -c 'psql -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -v ON_ERROR_STOP=1 -f -' < scripts/explain.sql
+
+metrics: ## Print the API process metrics from its internal-only listener
+	$(COMPOSE) exec -T webhook-api wget -qO- http://127.0.0.1:9091/metrics
+
+openapi: ## Print the embedded OpenAPI contract (served at /openapi.yaml)
+	@curl -fsS http://localhost:8090/openapi.yaml
 
 test-integration: ## Run the full Go suite (with -race) against a throwaway Postgres 16 container
 	@docker rm -f $(TEST_DB_NAME) >/dev/null 2>&1 || true

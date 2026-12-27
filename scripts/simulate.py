@@ -677,11 +677,12 @@ def drill_lease() -> None:
     orders = task_named(detail, "orders-service")
     print(f"Event {event_id} delivered normally; now simulating a worker that crashed mid-delivery")
 
-    # Put the task back in `processing` with an already-expired lease, exactly what a
-    # worker that claimed it and died (attempt 1, never recorded) would leave behind.
+    # Put the task back in `processing` exactly as a worker that claimed it and died
+    # (attempt 1, never recorded) would leave behind. First stage a still-live lease so
+    # the GET is race-free (the worker cannot reclaim it); then expire the lease.
     db_exec(
         "UPDATE delivery_tasks SET status='processing', attempt_count=1, "
-        "locked_until = now() - interval '5 seconds', next_attempt_at = now() - interval '5 seconds', "
+        "locked_until = now() + interval '10 seconds', next_attempt_at = now(), "
         "last_error = 'simulated crash: lease left to expire', updated_at = now() "
         f"WHERE id = '{orders['id']}'"
     )
@@ -689,11 +690,16 @@ def drill_lease() -> None:
     stale_orders = task_named(stale, "orders-service")
     expect(
         stale_orders["status"] == "processing" and stale_orders["attempt_count"] == 1,
-        f"could not stage stale lease: {stale_orders}",
+        f"could not stage in-flight task: {stale_orders}",
     )
     print(
-        f"Staged stale lease: orders-service status=processing attempt_count=1 "
-        f"locked_until in the past (version still {stale_orders['version']})"
+        f"Staged crashed worker state: orders-service status=processing attempt_count=1 "
+        f"live lease (version still {stale_orders['version']}); now expiring the lease"
+    )
+    db_exec(
+        "UPDATE delivery_tasks SET locked_until = now() - interval '1 second', "
+        "updated_at = now() "
+        f"WHERE id = '{orders['id']}'"
     )
 
     detail = wait_event(

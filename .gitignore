@@ -8,11 +8,15 @@
 # Go build output
 /engine/bin/
 /engine/engine
+/engine/coverage.out
 
-# Python
+# Python / test tooling
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
 
 # Editors / OS
 .DS_Store
