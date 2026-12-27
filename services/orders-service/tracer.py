@@ -34,6 +34,24 @@ logger = logging.getLogger("traced")
 
 _TRACE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 _SPAN_ID_RE = re.compile(r"^[0-9a-f]{16}$")
+# W3C Trace Context: version-traceid-parentid-traceflags (all lowercase hex).
+_TRACEPARENT_RE = re.compile(r"^([0-9a-f]{2})-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$")
+
+
+def parse_traceparent(value: str) -> tuple[str, str, str] | None:
+    """Return ``(trace_id, parent_span_id, trace_flags)`` from a valid W3C header.
+
+    Invalid versions, all-zero trace/span IDs, and malformed values are ignored. This
+    keeps the brief's X-Trace-Id / X-Parent-Span-Id contract while letting standard
+    W3C-instrumented callers join the same trace.
+    """
+    match = _TRACEPARENT_RE.match((value or "").strip().lower())
+    if not match:
+        return None
+    version, trace_id, parent_span_id, flags = match.groups()
+    if version == "ff" or trace_id == "0" * 32 or parent_span_id == "0" * 16:
+        return None
+    return trace_id, parent_span_id, flags
 
 
 class Tracer:
@@ -189,9 +207,14 @@ class TraceMiddleware:
             headers[raw_name.decode("latin-1").lower()] = raw_value.decode("latin-1").strip()
 
         trace_id = headers.get("x-trace-id", "").lower()
+        parent_span_id = headers.get("x-parent-span-id", "").lower()
+        # Brief-specific headers win when valid; otherwise join a W3C trace.
+        if not _TRACE_ID_RE.match(trace_id) or not _SPAN_ID_RE.match(parent_span_id):
+            w3c = parse_traceparent(headers.get("traceparent", ""))
+            if w3c is not None:
+                trace_id, parent_span_id, _flags = w3c
         if not _TRACE_ID_RE.match(trace_id):
             trace_id = secrets.token_hex(16)
-        parent_span_id = headers.get("x-parent-span-id", "").lower()
         if not _SPAN_ID_RE.match(parent_span_id):
             parent_span_id = ""
 

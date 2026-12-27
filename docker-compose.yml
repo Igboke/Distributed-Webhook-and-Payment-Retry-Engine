@@ -5,16 +5,27 @@ name: webhook-engine
 x-engine-env: &engine-env
   DATABASE_URL: postgres://${POSTGRES_USER:-webhook}:${POSTGRES_PASSWORD:-webhook}@webhook-db:5432/${POSTGRES_DB:-webhook}?sslmode=disable
   DB_MAX_CONNS: ${DB_MAX_CONNS:-10}
+  METRICS_ADDR: ${METRICS_ADDR:-:9091}
   TRACED_URL: ${TRACED_URL:-http://api:8080}
   TRACED_API_KEY: ${TRACED_API_KEY:-}
   TARGET_HTTP_TIMEOUT: ${TARGET_HTTP_TIMEOUT:-5s}
   MAX_ATTEMPTS: ${MAX_ATTEMPTS:-5}
+  CIRCUIT_FAILURE_THRESHOLD: ${CIRCUIT_FAILURE_THRESHOLD:-5}
+  CIRCUIT_COOLDOWN: ${CIRCUIT_COOLDOWN:-10s}
   LOG_LEVEL: ${LOG_LEVEL:-info}
 
 x-target-env: &target-env
   TRACED_URL: ${TRACED_URL:-http://api:8080}
   TRACED_API_KEY: ${TRACED_API_KEY:-}
   LOG_LEVEL: ${LOG_LEVEL:-info}
+  # Targets own their effect tables (orders.* / ledger.*) but share the engine DB and
+  # the Redis idempotency layer. Redis is a shared cache/lock; Postgres is the durable
+  # effect ledger, so either can be restarted without double-applying an effect.
+  DATABASE_URL: postgres://${POSTGRES_USER:-webhook}:${POSTGRES_PASSWORD:-webhook}@webhook-db:5432/${POSTGRES_DB:-webhook}?sslmode=disable
+  REDIS_URL: ${REDIS_URL:-redis://webhook-redis:6379/0}
+  TARGET_DB_POOL_MAX: ${TARGET_DB_POOL_MAX:-10}
+  IDEMPOTENCY_TTL_SECONDS: ${IDEMPOTENCY_TTL_SECONDS:-86400}
+  IDEMPOTENCY_LOCK_TTL_MS: ${IDEMPOTENCY_LOCK_TTL_MS:-30000}
 
 services:
   nginx:
@@ -54,9 +65,27 @@ services:
       start_period: 5s
     restart: unless-stopped
 
+  webhook-redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec", "--maxmemory-policy", "noeviction"]
+    volumes:
+      - webhook-redis-data:/data
+    networks:
+      - internal
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 3s
+    restart: unless-stopped
+
   webhook-api:
     build:
       context: ./engine
+      args:
+        VERSION: ${IMAGE_VERSION:-dev}
+        VCS_REF: ${VCS_REF:-unknown}
     image: webhook-engine-engine:local
     command: ["sh", "-c", "/app/engine migrate && exec /app/engine api"]
     environment:
@@ -106,9 +135,17 @@ services:
   orders-service:
     build:
       context: ./services/orders-service
+      args:
+        VERSION: ${IMAGE_VERSION:-dev}
+        VCS_REF: ${VCS_REF:-unknown}
     image: webhook-engine-orders-service:local
     environment:
       <<: *target-env
+    depends_on:
+      webhook-db:
+        condition: service_healthy
+      webhook-redis:
+        condition: service_healthy
     networks:
       - internal
       - traced_traced
@@ -121,15 +158,23 @@ services:
       interval: 5s
       timeout: 3s
       retries: 12
-      start_period: 3s
+      start_period: 10s
     restart: unless-stopped
 
   ledger-service:
     build:
       context: ./services/ledger-service
+      args:
+        VERSION: ${IMAGE_VERSION:-dev}
+        VCS_REF: ${VCS_REF:-unknown}
     image: webhook-engine-ledger-service:local
     environment:
       <<: *target-env
+    depends_on:
+      webhook-db:
+        condition: service_healthy
+      webhook-redis:
+        condition: service_healthy
     networks:
       - internal
       - traced_traced
@@ -142,11 +187,12 @@ services:
       interval: 5s
       timeout: 3s
       retries: 12
-      start_period: 3s
+      start_period: 10s
     restart: unless-stopped
 
 volumes:
   webhook-pgdata:
+  webhook-redis-data:
 
 networks:
   internal:
