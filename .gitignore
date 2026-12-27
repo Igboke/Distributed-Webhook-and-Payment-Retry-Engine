@@ -1,0 +1,20 @@
+# Private working notes / study material (never committed)
+/dev_files/
+
+# Local secrets and environment overrides
+/.env
+/.env.local
+
+# Go build output
+/engine/bin/
+/engine/engine
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Editors / OS
+.DS_Store
+.idea/
+.vscode/
