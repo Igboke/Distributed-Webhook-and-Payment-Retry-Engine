@@ -39,7 +39,7 @@ func signStripe(body []byte, secret string) string {
 
 func newTestReceiver(t *testing.T, repo *fakeIngestor, tracer *fakeTracer, clock *fakeClock, ids *fakeIDs) *ReceiverService {
 	t.Helper()
-	svc, err := NewReceiverService(repo, tracer, clock, ids, ReceiverConfig{
+	svc, err := NewReceiverService(repo, tracer, &fakeMetrics{}, clock, ids, ReceiverConfig{
 		WebhookSecret: receiverSecret,
 		Targets:       []domain.DeliveryTarget{ordersTarget, ledgerTarget},
 		MaxAttempts:   domain.DefaultMaxAttempts,
@@ -331,6 +331,43 @@ func TestReceiveCopiesRawBodyIntoEvent(t *testing.T) {
 	}
 }
 
+func TestReceiveObservesIngestMetricsForEveryOutcome(t *testing.T) {
+	existing := domain.WebhookEvent{ID: "existing", TraceID: strings.Repeat("e", 32)}
+	cases := []struct {
+		name    string
+		result  domain.IngestResult
+		want    domain.IngestResult
+		wantErr bool
+	}{
+		{"created", domain.IngestCreated, domain.IngestCreated, false},
+		{"duplicate", domain.IngestDuplicate, domain.IngestDuplicate, false},
+		{"hash conflict", domain.IngestHashConflict, domain.IngestHashConflict, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := &fakeIngestor{result: tc.result, existing: existing}
+			metrics := &fakeMetrics{}
+			svc, err := NewReceiverService(repo, &fakeTracer{}, metrics, newFakeClock(time.Unix(0, 0), time.Millisecond), &fakeIDs{}, ReceiverConfig{
+				WebhookSecret: receiverSecret,
+				Targets:       []domain.DeliveryTarget{ordersTarget},
+			})
+			if err != nil {
+				t.Fatalf("NewReceiverService: %v", err)
+			}
+			body := []byte(paystackBody)
+			_, err = svc.Receive(context.Background(), ReceiveInput{
+				Provider: "paystack", Body: body, Signature: signPaystack(body, receiverSecret),
+			})
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("Receive error = %v, wantErr %v", err, tc.wantErr)
+			}
+			if len(metrics.ingests) != 1 || metrics.ingests[0] != tc.want {
+				t.Fatalf("ingest metrics = %v, want [%v]", metrics.ingests, tc.want)
+			}
+		})
+	}
+}
+
 func TestNewReceiverServiceValidation(t *testing.T) {
 	repo := &fakeIngestor{}
 	tracer := &fakeTracer{}
@@ -338,29 +375,32 @@ func TestNewReceiverServiceValidation(t *testing.T) {
 	ids := &fakeIDs{}
 	validCfg := ReceiverConfig{WebhookSecret: receiverSecret, Targets: []domain.DeliveryTarget{ordersTarget}}
 
-	if _, err := NewReceiverService(nil, tracer, clock, ids, validCfg); err == nil {
+	if _, err := NewReceiverService(nil, tracer, &fakeMetrics{}, clock, ids, validCfg); err == nil {
 		t.Fatal("expected error for nil ingestor")
 	}
-	if _, err := NewReceiverService(repo, nil, clock, ids, validCfg); err == nil {
+	if _, err := NewReceiverService(repo, nil, &fakeMetrics{}, clock, ids, validCfg); err == nil {
 		t.Fatal("expected error for nil tracer")
 	}
-	if _, err := NewReceiverService(repo, tracer, nil, ids, validCfg); err == nil {
+	if _, err := NewReceiverService(repo, tracer, nil, clock, ids, validCfg); err == nil {
+		t.Fatal("expected error for nil metrics")
+	}
+	if _, err := NewReceiverService(repo, tracer, &fakeMetrics{}, nil, ids, validCfg); err == nil {
 		t.Fatal("expected error for nil clock")
 	}
-	if _, err := NewReceiverService(repo, tracer, clock, nil, validCfg); err == nil {
+	if _, err := NewReceiverService(repo, tracer, &fakeMetrics{}, clock, nil, validCfg); err == nil {
 		t.Fatal("expected error for nil ids")
 	}
-	if _, err := NewReceiverService(repo, tracer, clock, ids, ReceiverConfig{Targets: []domain.DeliveryTarget{ordersTarget}}); err == nil {
+	if _, err := NewReceiverService(repo, tracer, &fakeMetrics{}, clock, ids, ReceiverConfig{Targets: []domain.DeliveryTarget{ordersTarget}}); err == nil {
 		t.Fatal("expected error for empty secret")
 	}
-	if _, err := NewReceiverService(repo, tracer, clock, ids, ReceiverConfig{WebhookSecret: receiverSecret}); err == nil {
+	if _, err := NewReceiverService(repo, tracer, &fakeMetrics{}, clock, ids, ReceiverConfig{WebhookSecret: receiverSecret}); err == nil {
 		t.Fatal("expected error for no targets")
 	}
-	if _, err := NewReceiverService(repo, tracer, clock, ids, ReceiverConfig{WebhookSecret: receiverSecret, Targets: []domain.DeliveryTarget{{Name: "orders-service"}}}); err == nil {
+	if _, err := NewReceiverService(repo, tracer, &fakeMetrics{}, clock, ids, ReceiverConfig{WebhookSecret: receiverSecret, Targets: []domain.DeliveryTarget{{Name: "orders-service"}}}); err == nil {
 		t.Fatal("expected error for target without URL")
 	}
 
-	svc, err := NewReceiverService(repo, tracer, clock, ids, validCfg)
+	svc, err := NewReceiverService(repo, tracer, &fakeMetrics{}, clock, ids, validCfg)
 	if err != nil {
 		t.Fatalf("valid config rejected: %v", err)
 	}

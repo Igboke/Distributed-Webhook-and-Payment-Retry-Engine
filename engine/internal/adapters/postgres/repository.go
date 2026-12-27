@@ -12,11 +12,14 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"webhook-engine/internal/domain"
+	"webhook-engine/internal/ports"
 )
 
 const (
 	eventColumns = `id, provider, provider_event_id, event_type, payload, payload_hash, trace_id, root_span_id, received_at`
 	taskColumns  = `id, event_id, target_name, target_url, status, attempt_count, max_attempts, version, next_attempt_at, locked_until, last_error, updated_at`
+	// taskAvailableChannel is the PostgreSQL NOTIFY channel for best-effort worker wakeups.
+	taskAvailableChannel = "webhook_tasks"
 )
 
 // Repository implements ports.EventRepository on top of a pgx pool.
@@ -129,6 +132,12 @@ func (r *Repository) Ingest(ctx context.Context, event domain.WebhookEvent, task
 		}
 	}
 
+	// Wake idle workers at commit time. NOTIFY is transactional (delivered only if this
+	// transaction commits) and best-effort: the 500 ms poll remains the durable fallback.
+	if _, err := tx.Exec(ctx, `SELECT pg_notify($1, '')`, taskAvailableChannel); err != nil {
+		return domain.IngestOutcome{}, fmt.Errorf("notify task availability: %w", err)
+	}
+
 	if err := tx.Commit(ctx); err != nil {
 		return domain.IngestOutcome{}, fmt.Errorf("commit ingest transaction: %w", err)
 	}
@@ -147,14 +156,32 @@ func (r *Repository) Ingest(ctx context.Context, event domain.WebhookEvent, task
 // optimistic-lock token, while the worker fence uses (version, attempt_count) as read
 // at claim time (see RecordAttempt).
 const claimDueSQL = `
-WITH due AS (
-    SELECT id
+WITH due_pending AS (
+    SELECT id, next_attempt_at
     FROM delivery_tasks
-    WHERE (status IN ('pending', 'retrying') AND next_attempt_at <= now())
-       OR (status = 'processing' AND locked_until IS NOT NULL AND locked_until < now())
+    WHERE status IN ('pending', 'retrying') AND next_attempt_at <= now()
     ORDER BY next_attempt_at ASC, id ASC
     LIMIT $1
     FOR UPDATE SKIP LOCKED
+),
+due_expired AS (
+    SELECT id, next_attempt_at
+    FROM delivery_tasks
+    WHERE status = 'processing' AND locked_until IS NOT NULL AND locked_until < now()
+    ORDER BY locked_until ASC, id ASC
+    LIMIT $1
+    FOR UPDATE SKIP LOCKED
+),
+candidates AS (
+    SELECT id, next_attempt_at FROM due_pending
+    UNION ALL
+    SELECT id, next_attempt_at FROM due_expired
+),
+due AS (
+    SELECT id, next_attempt_at
+    FROM candidates
+    ORDER BY next_attempt_at ASC, id ASC
+    LIMIT $1
 ),
 claimed AS (
     UPDATE delivery_tasks t
@@ -229,10 +256,6 @@ func (r *Repository) RecordAttempt(ctx context.Context, o domain.AttemptOutcome)
 	default:
 		return false, fmt.Errorf("postgres: invalid attempt outcome status %q", o.Status)
 	}
-	attemptUUID, err := uuidParam(o.AttemptID)
-	if err != nil {
-		return false, fmt.Errorf("record attempt: %w", err)
-	}
 	taskUUID, err := uuidParam(o.TaskID)
 	if err != nil {
 		return false, fmt.Errorf("record attempt: %w", err)
@@ -250,6 +273,36 @@ func (r *Repository) RecordAttempt(ctx context.Context, o domain.AttemptOutcome)
 		errorMessage = &msg
 	}
 
+	if o.Skipped {
+		// Circuit-breaker deferral: no HTTP call happened, so no attempt audit row is
+		// written and the claim's attempt_count increment is undone. The task remains
+		// fenced by (version, attempt_count) like any other completion.
+		if o.Status != domain.StatusRetrying {
+			return false, fmt.Errorf("postgres: skipped outcome must be retrying, got %q", o.Status)
+		}
+		tag, err := tx.Exec(ctx, `
+			UPDATE delivery_tasks
+			SET status = 'retrying',
+			    attempt_count = GREATEST(attempt_count - 1, 0),
+			    locked_until = NULL,
+			    last_error = $4,
+			    next_attempt_at = $5,
+			    updated_at = $6
+			WHERE id = $1 AND status = 'processing' AND version = $2 AND attempt_count = $3`,
+			taskUUID, o.Version, o.AttemptNumber, errorMessage, o.NextAttemptAt, o.CompletedAt)
+		if err != nil {
+			return false, fmt.Errorf("defer delivery task after circuit breaker: %w", err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return false, fmt.Errorf("commit circuit-breaker deferral: %w", err)
+		}
+		return tag.RowsAffected() > 0, nil
+	}
+
+	attemptUUID, err := uuidParam(o.AttemptID)
+	if err != nil {
+		return false, fmt.Errorf("record attempt: %w", err)
+	}
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO delivery_attempts
 			(id, task_id, attempt_number, worker_id, span_id, http_status, duration_ms, error_message, created_at)
@@ -322,6 +375,9 @@ func (r *Repository) ReplayTask(ctx context.Context, taskID string, expectedVers
 		RETURNING `+taskColumns,
 		taskUUID, expectedVersion))
 	if err == nil {
+		// Best-effort wakeup; the replay response is already committed and polling will
+		// still pick the task up if NOTIFY is lost.
+		_ = r.PublishTaskAvailable(ctx)
 		return task, nil
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
@@ -438,6 +494,110 @@ func (r *Repository) Ping(ctx context.Context) error {
 		return fmt.Errorf("postgres ping: %w", err)
 	}
 	return nil
+}
+
+// PublishTaskAvailable implements ports.TaskAvailabilityPublisher.
+func (r *Repository) PublishTaskAvailable(ctx context.Context) error {
+	if _, err := r.pool.Exec(ctx, `SELECT pg_notify($1, '')`, taskAvailableChannel); err != nil {
+		return fmt.Errorf("notify task availability: %w", err)
+	}
+	return nil
+}
+
+// ListenTaskAvailable implements ports.TaskSignal. It holds one dedicated PostgreSQL
+// connection with LISTEN webhook_tasks and calls wake for each notification. On any
+// connection error it reconnects with a short backoff; the worker's poll remains the
+// source of truth, so a lost notification can never lose a task.
+func (r *Repository) ListenTaskAvailable(ctx context.Context, wake func()) error {
+	for {
+		if ctx.Err() != nil {
+			return nil
+		}
+		pooled, err := r.pool.Acquire(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			if !sleepContext(ctx, 500*time.Millisecond) {
+				return nil
+			}
+			continue
+		}
+		conn := pooled.Hijack() // keep LISTEN off pooled connections
+		if _, err := conn.Exec(ctx, `LISTEN `+taskAvailableChannel); err != nil {
+			_ = conn.Close(context.WithoutCancel(ctx))
+			if !sleepContext(ctx, 500*time.Millisecond) {
+				return nil
+			}
+			continue
+		}
+		for {
+			_, err := conn.WaitForNotification(ctx)
+			if err != nil {
+				break
+			}
+			if wake != nil {
+				wake()
+			}
+		}
+		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		_ = conn.Close(closeCtx)
+		cancel()
+		if ctx.Err() != nil {
+			return nil
+		}
+		if !sleepContext(ctx, 500*time.Millisecond) {
+			return nil
+		}
+	}
+}
+
+// QueueStats implements ports.QueueStatsProvider using scrape-time queries. The metrics
+// server has its own timeout; errors are returned so the adapter can omit stale values.
+func (r *Repository) QueueStats(ctx context.Context) (ports.QueueStats, error) {
+	stats := ports.QueueStats{Statuses: map[domain.TaskStatus]int64{}}
+	rows, err := r.pool.Query(ctx, `
+		SELECT status, count(*)::bigint
+		FROM delivery_tasks
+		GROUP BY status`)
+	if err != nil {
+		return ports.QueueStats{}, fmt.Errorf("queue stats by status: %w", err)
+	}
+	for rows.Next() {
+		var status string
+		var count int64
+		if err := rows.Scan(&status, &count); err != nil {
+			rows.Close()
+			return ports.QueueStats{}, fmt.Errorf("scan queue stats: %w", err)
+		}
+		stats.Statuses[domain.TaskStatus(status)] = count
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return ports.QueueStats{}, fmt.Errorf("iterate queue stats: %w", err)
+	}
+
+	if err := r.pool.QueryRow(ctx, `
+		SELECT count(*)::bigint,
+		       COALESCE(MAX(EXTRACT(EPOCH FROM (now() - next_attempt_at))), 0)::float8
+		FROM delivery_tasks
+		WHERE (status IN ('pending', 'retrying') AND next_attempt_at <= now())
+		   OR (status = 'processing' AND locked_until IS NOT NULL AND locked_until < now())`,
+	).Scan(&stats.DueTasks, &stats.OldestDueSeconds); err != nil {
+		return ports.QueueStats{}, fmt.Errorf("queue due stats: %w", err)
+	}
+	return stats, nil
+}
+
+func sleepContext(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
 }
 
 // listTasks returns every task of one event, ordered deterministically.

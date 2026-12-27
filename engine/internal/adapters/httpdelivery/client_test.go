@@ -15,8 +15,8 @@ import (
 
 func TestDeliverSendsContractHeadersAndPayload(t *testing.T) {
 	type captured struct {
-		method, path, contentType, traceID, parentSpanID, idempotencyKey, eventID, eventType, provider string
-		body                                                                                           string
+		method, path, contentType, traceID, parentSpanID, traceparent, idempotencyKey, eventID, eventType, provider string
+		body                                                                                                        string
 	}
 	got := make(chan captured, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -27,6 +27,7 @@ func TestDeliverSendsContractHeadersAndPayload(t *testing.T) {
 			contentType:    r.Header.Get("Content-Type"),
 			traceID:        r.Header.Get("X-Trace-Id"),
 			parentSpanID:   r.Header.Get("X-Parent-Span-Id"),
+			traceparent:    r.Header.Get("Traceparent"),
 			idempotencyKey: r.Header.Get("X-Idempotency-Key"),
 			eventID:        r.Header.Get("X-Event-Id"),
 			eventType:      r.Header.Get("X-Event-Type"),
@@ -75,6 +76,9 @@ func TestDeliverSendsContractHeadersAndPayload(t *testing.T) {
 	if c.parentSpanID != "0000000000000001" {
 		t.Fatalf("X-Parent-Span-Id = %q", c.parentSpanID)
 	}
+	if want := "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-0000000000000001-01"; c.traceparent != want {
+		t.Fatalf("Traceparent = %q, want %q", c.traceparent, want)
+	}
 	if c.idempotencyKey != "11111111-1111-4111-8111-111111111111" {
 		t.Fatalf("X-Idempotency-Key = %q", c.idempotencyKey)
 	}
@@ -102,6 +106,46 @@ func TestDeliverNon2xxIsReturnedNotErrored(t *testing.T) {
 	}
 	if !strings.Contains(resp.Body, "chaos: injected failure") {
 		t.Fatalf("body = %q, want downstream error snippet", resp.Body)
+	}
+}
+
+func TestDeliverParsesRetryAfterSecondsAndHTTPDate(t *testing.T) {
+	tests := []struct {
+		name   string
+		header string
+		want   time.Duration
+	}{
+		{"integer seconds", "7", 7 * time.Second},
+		{"zero ignored", "0", 0},
+		{"negative ignored", "-3", 0},
+		{"invalid ignored", "soon", 0},
+		{"http date", time.Now().Add(30 * time.Second).UTC().Format(http.TimeFormat), 30 * time.Second},
+		{"past http date", time.Now().Add(-time.Minute).UTC().Format(http.TimeFormat), 0},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.header != "" {
+					w.Header().Set("Retry-After", tc.header)
+				}
+				w.WriteHeader(http.StatusTooManyRequests)
+			}))
+			defer srv.Close()
+			client, _ := New(time.Second)
+			resp, err := client.Deliver(context.Background(), ports.DeliveryRequest{URL: srv.URL, Payload: []byte(`{}`)})
+			if err != nil {
+				t.Fatalf("Deliver: %v", err)
+			}
+			if tc.name == "http date" {
+				if resp.RetryAfter < 28*time.Second || resp.RetryAfter > 31*time.Second {
+					t.Fatalf("RetryAfter = %v, want ~30s", resp.RetryAfter)
+				}
+				return
+			}
+			if resp.RetryAfter != tc.want {
+				t.Fatalf("RetryAfter = %v, want %v", resp.RetryAfter, tc.want)
+			}
+		})
 	}
 }
 

@@ -642,6 +642,66 @@ func TestRequestLoggingCapturesStatusAndPath(t *testing.T) {
 	}
 }
 
+type recordingHTTPMetrics struct {
+	method, route string
+	status        int
+	calls         int
+}
+
+func (r *recordingHTTPMetrics) ObserveHTTPRequest(method, route string, status int, _ time.Duration) {
+	r.method, r.route, r.status = method, route, status
+	r.calls++
+}
+
+func TestOpenAPISpecIsServedFromEmbeddedContract(t *testing.T) {
+	ts := newTestServer(t, nil)
+	rec := ts.do(http.MethodGet, "/openapi.yaml", "", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	if got := rec.Header().Get("Content-Type"); !strings.HasPrefix(got, "application/yaml") {
+		t.Fatalf("Content-Type = %q, want application/yaml", got)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{"openapi: 3.0.3", "/webhooks/{provider}:", "/api/tasks/{task_id}/replay:", "version conflict"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("OpenAPI document missing %q", want)
+		}
+	}
+	if rec := ts.do(http.MethodPost, "/openapi.yaml", "", nil); rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /openapi.yaml status = %d, want 405", rec.Code)
+	}
+}
+
+func TestHTTPMetricsRecordRoutePatternAndStatus(t *testing.T) {
+	metrics := &recordingHTTPMetrics{}
+	h, err := New(Deps{
+		Receiver:  &fakeReceiver{res: app.ReceiveResult{EventID: "e", TraceID: "t"}},
+		Replayer:  &fakeReplayer{},
+		Inspector: &fakeInspector{},
+		Readiness: &fakeReadiness{},
+		Metrics:   metrics,
+		Logger:    discardLogger(),
+	}, Config{})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/webhooks/paystack", strings.NewReader(`{}`))
+	req.Header.Set("X-Paystack-Signature", "sig")
+	rec := httptest.NewRecorder()
+	h.Routes().ServeHTTP(rec, req)
+	if metrics.calls != 1 || metrics.method != http.MethodPost || metrics.status != http.StatusAccepted || metrics.route != "POST /webhooks/{provider}" {
+		t.Fatalf("metrics observation = %+v, want pattern POST /webhooks/{provider}", metrics)
+	}
+
+	// Unknown paths are bucketed under a bounded label instead of the raw path.
+	rec = httptest.NewRecorder()
+	h.Routes().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/nope/"+strings.Repeat("x", 200), nil))
+	if metrics.calls != 2 || metrics.route != "unmatched" || metrics.status != http.StatusNotFound {
+		t.Fatalf("unmatched metrics observation = %+v", metrics)
+	}
+}
+
 func TestNewValidation(t *testing.T) {
 	valid := Deps{
 		Receiver:  &fakeReceiver{},

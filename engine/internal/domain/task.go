@@ -107,9 +107,12 @@ type AttemptOutcome struct {
 	WorkerID      string
 	SpanID        string
 	// Status must be one of StatusSucceeded, StatusRetrying, or StatusDeadLetter.
-	Status        TaskStatus
-	HTTPStatus    *int
-	Duration      time.Duration
+	Status     TaskStatus
+	HTTPStatus *int
+	Duration   time.Duration
+	// Skipped marks a circuit-breaker deferral: no HTTP call happened, so no audit row
+	// is inserted and attempt_count is decremented (the retry budget is not consumed).
+	Skipped       bool
 	ErrorMessage  string // empty is stored as NULL
 	NextAttemptAt time.Time
 	CompletedAt   time.Time

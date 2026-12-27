@@ -200,7 +200,10 @@ func TestMigrateAppliesRecordsAndIsIdempotent(t *testing.T) {
 			t.Fatalf("table %s missing after Migrate", table)
 		}
 	}
-	for _, index := range []string{"idx_delivery_tasks_due", "idx_delivery_tasks_event_id", "idx_webhook_events_received_at", "idx_delivery_attempts_task_id"} {
+	for _, index := range []string{
+		"idx_delivery_tasks_due", "idx_delivery_tasks_event_id", "idx_webhook_events_received_at",
+		"idx_delivery_attempts_task_id", "idx_delivery_tasks_claim_due", "idx_delivery_tasks_claim_expired_lease",
+	} {
 		if n := countRows(t, pool, `SELECT count(*) FROM pg_indexes WHERE schemaname='public' AND indexname=$1`, index); n != 1 {
 			t.Fatalf("index %s missing after Migrate", index)
 		}
@@ -1351,5 +1354,137 @@ func TestSchemaConstraintsAndCascade(t *testing.T) {
 	}
 	if n := countRows(t, pool, `SELECT count(*) FROM delivery_attempts`); n != 0 {
 		t.Fatalf("attempts after cascade delete = %d, want 0", n)
+	}
+}
+
+// ---- circuit deferral, queue stats, and LISTEN/NOTIFY ------------------------------
+
+func TestRecordAttemptSkippedDecrementsAttemptWithoutAuditRow(t *testing.T) {
+	repo, pool := newTestRepo(t)
+	ctx := context.Background()
+	ev, tasks := eventWithTasks(1, domain.ProviderPaystack, "skipped", time.Now().UTC().Add(-time.Minute))
+	mustIngest(t, repo, ev, tasks)
+	claimed, err := repo.ClaimDueTasks(ctx, 1, 30*time.Second)
+	if err != nil || len(claimed) != 1 {
+		t.Fatalf("ClaimDueTasks = (%d, %v)", len(claimed), err)
+	}
+	task := claimed[0]
+	if task.Task.AttemptCount != 1 {
+		t.Fatalf("attempt_count after claim = %d, want 1", task.Task.AttemptCount)
+	}
+	retryAt := time.Now().UTC().Add(10 * time.Second).Truncate(time.Microsecond)
+	outcome := domain.AttemptOutcome{
+		TaskID:        task.Task.ID,
+		Version:       task.Task.Version,
+		AttemptNumber: task.Task.AttemptCount,
+		WorkerID:      "worker-a",
+		Status:        domain.StatusRetrying,
+		Skipped:       true,
+		ErrorMessage:  "circuit open for target orders-service",
+		NextAttemptAt: retryAt,
+		CompletedAt:   retryAt.Add(-10 * time.Second),
+	}
+	applied, err := repo.RecordAttempt(ctx, outcome)
+	if err != nil || !applied {
+		t.Fatalf("RecordAttempt(skipped) = (%v, %v), want (true, nil)", applied, err)
+	}
+	var status string
+	var attemptCount, version int
+	var lockedUntil *time.Time
+	var lastErr *string
+	var nextAttempt time.Time
+	if err := pool.QueryRow(ctx, `SELECT status, attempt_count, version, locked_until, last_error, next_attempt_at FROM delivery_tasks WHERE id=$1`, uuidOrFail(t, task.Task.ID)).
+		Scan(&status, &attemptCount, &version, &lockedUntil, &lastErr, &nextAttempt); err != nil {
+		t.Fatalf("read deferred task: %v", err)
+	}
+	if status != "retrying" || attemptCount != 0 || version != 1 || lockedUntil != nil {
+		t.Fatalf("deferred task = status %s attempts %d version %d locked %v", status, attemptCount, version, lockedUntil)
+	}
+	if lastErr == nil || !strings.Contains(*lastErr, "circuit open") || !nextAttempt.Equal(retryAt) {
+		t.Fatalf("deferred task error/next = %v / %v", lastErr, nextAttempt)
+	}
+	if n := countRows(t, pool, `SELECT count(*) FROM delivery_attempts`); n != 0 {
+		t.Fatalf("audit attempts after skipped outcome = %d, want 0", n)
+	}
+	if applied, err := repo.RecordAttempt(ctx, outcome); err != nil || applied {
+		t.Fatalf("stale skipped outcome = (%v, %v), want (false, nil) after task left processing", applied, err)
+	}
+}
+
+func TestQueueStatsReportsStatusesDueAndOldestAge(t *testing.T) {
+	repo, pool := newTestRepo(t)
+	ctx := context.Background()
+	ev, tasks := eventWithTasks(1, domain.ProviderStripe, "stats", time.Now().UTC().Add(-time.Minute))
+	mustIngest(t, repo, ev, tasks)
+	if _, err := repo.ClaimDueTasks(ctx, 1, 30*time.Second); err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	// Make the remaining pending task due two seconds in the past so the age is stable.
+	execSQL(t, pool, `UPDATE delivery_tasks SET next_attempt_at = now() - interval '2 seconds' WHERE status = 'pending'`)
+	stats, err := repo.QueueStats(ctx)
+	if err != nil {
+		t.Fatalf("QueueStats: %v", err)
+	}
+	if stats.Statuses[domain.StatusPending] != 1 || stats.Statuses[domain.StatusProcessing] != 1 {
+		t.Fatalf("status counts = %v", stats.Statuses)
+	}
+	if stats.DueTasks != 1 {
+		t.Fatalf("DueTasks = %d, want 1 (processing lease still live)", stats.DueTasks)
+	}
+	if stats.OldestDueSeconds < 1.5 || stats.OldestDueSeconds > 60 {
+		t.Fatalf("OldestDueSeconds = %v, want ~2+", stats.OldestDueSeconds)
+	}
+	// Expire the processing lease: it becomes due too.
+	execSQL(t, pool, `UPDATE delivery_tasks SET locked_until = now() - interval '1 second' WHERE status = 'processing'`)
+	stats, err = repo.QueueStats(ctx)
+	if err != nil {
+		t.Fatalf("QueueStats after lease expiry: %v", err)
+	}
+	if stats.DueTasks != 2 {
+		t.Fatalf("DueTasks after expired lease = %d, want 2", stats.DueTasks)
+	}
+}
+
+func TestTaskSignalReceivesPublishedWakeupAndStopsOnCancel(t *testing.T) {
+	repo, _ := newTestRepo(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	wakes := make(chan struct{}, 4)
+	done := make(chan error, 1)
+	go func() {
+		done <- repo.ListenTaskAvailable(ctx, func() {
+			select {
+			case wakes <- struct{}{}:
+			default:
+			}
+		})
+	}()
+
+	deadline := time.Now().Add(3 * time.Second)
+	notified := false
+	for time.Now().Before(deadline) {
+		if err := repo.PublishTaskAvailable(context.Background()); err != nil {
+			t.Fatalf("PublishTaskAvailable: %v", err)
+		}
+		select {
+		case <-wakes:
+			notified = true
+		case <-time.After(100 * time.Millisecond):
+		}
+		if notified {
+			break
+		}
+	}
+	if !notified {
+		t.Fatal("listener did not receive pg_notify wakeup")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("ListenTaskAvailable: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("listener did not stop after context cancellation")
 	}
 }

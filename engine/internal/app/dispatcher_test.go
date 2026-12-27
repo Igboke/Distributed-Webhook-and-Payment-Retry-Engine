@@ -53,16 +53,18 @@ func claimedTask(taskID, target, url string, attempt, maxAttempts int) domain.Cl
 func newWorkerForTest(t *testing.T, queue *fakeQueue, deliverer *fakeDeliverer, tracer *fakeTracer, clock *fakeClock, jitter time.Duration, mutate func(*WorkerConfig)) *DispatcherWorker {
 	t.Helper()
 	cfg := WorkerConfig{
-		WorkerID:     "worker-test",
-		BatchSize:    10,
-		PollInterval: time.Millisecond,
-		Lease:        30 * time.Second,
-		TaskTimeout:  20 * time.Second,
+		WorkerID:                "worker-test",
+		BatchSize:               10,
+		PollInterval:            time.Millisecond,
+		Lease:                   30 * time.Second,
+		TaskTimeout:             20 * time.Second,
+		CircuitFailureThreshold: 5,
+		CircuitCooldown:         10 * time.Second,
 	}
 	if mutate != nil {
 		mutate(&cfg)
 	}
-	worker, err := NewDispatcherWorker(queue, deliverer, tracer, clock, &fakeIDs{}, fixedJitter(jitter), discardLogger(), cfg)
+	worker, err := NewDispatcherWorker(queue, deliverer, tracer, &fakeMetrics{}, ports.NoopTaskSignal{}, clock, &fakeIDs{}, fixedJitter(jitter), discardLogger(), cfg)
 	if err != nil {
 		t.Fatalf("NewDispatcherWorker: %v", err)
 	}
@@ -146,11 +148,13 @@ func TestDeliverSuccess(t *testing.T) {
 		t.Fatalf("worker span timing = %v..%v", span.StartTime, span.EndTime)
 	}
 	wantTags := map[string]string{
-		"attempt":     "1",
-		"worker_id":   "worker-test",
-		"http.status": "200",
-		"task.id":     ordersTaskID,
-		"event.type":  "charge.success",
+		"attempt":      "1",
+		"max_attempts": "5",
+		"worker_id":    "worker-test",
+		"http.status":  "200",
+		"task.id":      ordersTaskID,
+		"event.type":   "charge.success",
+		"task.outcome": "succeeded",
 	}
 	if len(span.Tags) != len(wantTags) {
 		t.Fatalf("worker span tags = %v, want %v", span.Tags, wantTags)
@@ -523,27 +527,43 @@ func TestNewDispatcherWorkerValidation(t *testing.T) {
 	ids := &fakeIDs{}
 	jitter := fixedJitter(0)
 	logger := discardLogger()
-	valid := WorkerConfig{WorkerID: "w", BatchSize: 10, PollInterval: time.Millisecond, Lease: 30 * time.Second, TaskTimeout: 20 * time.Second}
+	metrics := &fakeMetrics{}
+	signal := ports.NoopTaskSignal{}
+	valid := WorkerConfig{
+		WorkerID:                "w",
+		BatchSize:               10,
+		PollInterval:            time.Millisecond,
+		Lease:                   30 * time.Second,
+		TaskTimeout:             20 * time.Second,
+		CircuitFailureThreshold: 5,
+		CircuitCooldown:         10 * time.Second,
+	}
 
-	if _, err := NewDispatcherWorker(nil, deliverer, tracer, clock, ids, jitter, logger, valid); err == nil {
+	if _, err := NewDispatcherWorker(nil, deliverer, tracer, metrics, signal, clock, ids, jitter, logger, valid); err == nil {
 		t.Fatal("expected error for nil queue")
 	}
-	if _, err := NewDispatcherWorker(queue, nil, tracer, clock, ids, jitter, logger, valid); err == nil {
+	if _, err := NewDispatcherWorker(queue, nil, tracer, metrics, signal, clock, ids, jitter, logger, valid); err == nil {
 		t.Fatal("expected error for nil deliverer")
 	}
-	if _, err := NewDispatcherWorker(queue, deliverer, nil, clock, ids, jitter, logger, valid); err == nil {
+	if _, err := NewDispatcherWorker(queue, deliverer, nil, metrics, signal, clock, ids, jitter, logger, valid); err == nil {
 		t.Fatal("expected error for nil tracer")
 	}
-	if _, err := NewDispatcherWorker(queue, deliverer, tracer, nil, ids, jitter, logger, valid); err == nil {
+	if _, err := NewDispatcherWorker(queue, deliverer, tracer, nil, signal, clock, ids, jitter, logger, valid); err == nil {
+		t.Fatal("expected error for nil metrics")
+	}
+	if _, err := NewDispatcherWorker(queue, deliverer, tracer, metrics, nil, clock, ids, jitter, logger, valid); err == nil {
+		t.Fatal("expected error for nil signal")
+	}
+	if _, err := NewDispatcherWorker(queue, deliverer, tracer, metrics, signal, nil, ids, jitter, logger, valid); err == nil {
 		t.Fatal("expected error for nil clock")
 	}
-	if _, err := NewDispatcherWorker(queue, deliverer, tracer, clock, nil, jitter, logger, valid); err == nil {
+	if _, err := NewDispatcherWorker(queue, deliverer, tracer, metrics, signal, clock, nil, jitter, logger, valid); err == nil {
 		t.Fatal("expected error for nil ids")
 	}
-	if _, err := NewDispatcherWorker(queue, deliverer, tracer, clock, ids, nil, logger, valid); err == nil {
+	if _, err := NewDispatcherWorker(queue, deliverer, tracer, metrics, signal, clock, ids, nil, logger, valid); err == nil {
 		t.Fatal("expected error for nil jitter")
 	}
-	if _, err := NewDispatcherWorker(queue, deliverer, tracer, clock, ids, jitter, nil, valid); err == nil {
+	if _, err := NewDispatcherWorker(queue, deliverer, tracer, metrics, signal, clock, ids, jitter, nil, valid); err == nil {
 		t.Fatal("expected error for nil logger")
 	}
 
@@ -555,18 +575,20 @@ func TestNewDispatcherWorkerValidation(t *testing.T) {
 		"zero task timeout":         func(c *WorkerConfig) { c.TaskTimeout = 0 },
 		"task timeout equals lease": func(c *WorkerConfig) { c.TaskTimeout = c.Lease },
 		"task timeout above lease":  func(c *WorkerConfig) { c.TaskTimeout = c.Lease + time.Second },
+		"zero circuit threshold":    func(c *WorkerConfig) { c.CircuitFailureThreshold = 0 },
+		"zero circuit cooldown":     func(c *WorkerConfig) { c.CircuitCooldown = 0 },
 	}
 	for name, mutate := range badConfigs {
 		t.Run(name, func(t *testing.T) {
 			cfg := valid
 			mutate(&cfg)
-			if _, err := NewDispatcherWorker(queue, deliverer, tracer, clock, ids, jitter, logger, cfg); err == nil {
+			if _, err := NewDispatcherWorker(queue, deliverer, tracer, metrics, signal, clock, ids, jitter, logger, cfg); err == nil {
 				t.Fatalf("expected validation error for %s", name)
 			}
 		})
 	}
 
-	if _, err := NewDispatcherWorker(queue, deliverer, tracer, clock, ids, jitter, logger, valid); err != nil {
+	if _, err := NewDispatcherWorker(queue, deliverer, tracer, metrics, signal, clock, ids, jitter, logger, valid); err != nil {
 		t.Fatalf("valid config rejected: %v", err)
 	}
 }

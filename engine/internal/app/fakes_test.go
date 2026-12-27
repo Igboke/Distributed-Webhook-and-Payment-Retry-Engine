@@ -218,6 +218,86 @@ func (f *fakeDeliverer) Requests() []ports.DeliveryRequest {
 	return out
 }
 
+// ---- metrics / signal -------------------------------------------------------------
+
+type deliveryObservation struct {
+	target   string
+	outcome  domain.TaskStatus
+	skipped  bool
+	duration time.Duration
+}
+
+type circuitObservation struct {
+	target string
+	state  string
+}
+
+type fakeMetrics struct {
+	mu          sync.Mutex
+	ingests     []domain.IngestResult
+	deliveries  []deliveryObservation
+	circuitLogs []circuitObservation
+}
+
+func (f *fakeMetrics) ObserveIngest(_ string, result domain.IngestResult) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ingests = append(f.ingests, result)
+}
+
+func (f *fakeMetrics) ObserveDelivery(target string, outcome domain.TaskStatus, skipped bool, duration time.Duration) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.deliveries = append(f.deliveries, deliveryObservation{target, outcome, skipped, duration})
+}
+
+func (f *fakeMetrics) SetCircuitState(target, state string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.circuitLogs = append(f.circuitLogs, circuitObservation{target, state})
+}
+
+func (f *fakeMetrics) Deliveries() []deliveryObservation {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]deliveryObservation(nil), f.deliveries...)
+}
+
+func (f *fakeMetrics) CircuitLogs() []circuitObservation {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]circuitObservation(nil), f.circuitLogs...)
+}
+
+type fakeSignal struct {
+	mu      sync.Mutex
+	wakeFn  func()
+	started chan struct{}
+}
+
+func (f *fakeSignal) ListenTaskAvailable(ctx context.Context, wake func()) error {
+	f.mu.Lock()
+	f.wakeFn = wake
+	f.mu.Unlock()
+	if f.started != nil {
+		select {
+		case f.started <- struct{}{}:
+		default:
+		}
+	}
+	<-ctx.Done()
+	return nil
+}
+
+func (f *fakeSignal) Wake() {
+	f.mu.Lock()
+	fn := f.wakeFn
+	f.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
 // ---- replayer / reader ------------------------------------------------------------
 
 type fakeReplayer struct {

@@ -52,6 +52,24 @@ type ReadinessChecker interface {
 	Ping(ctx context.Context) error
 }
 
+// TaskAvailabilityPublisher emits a best-effort wakeup after a task becomes claimable.
+// PostgreSQL uses NOTIFY; the transaction itself remains the source of truth.
+type TaskAvailabilityPublisher interface {
+	PublishTaskAvailable(ctx context.Context) error
+}
+
+// QueueStats is a point-in-time snapshot of delivery queue health.
+type QueueStats struct {
+	Statuses         map[domain.TaskStatus]int64
+	DueTasks         int64
+	OldestDueSeconds float64
+}
+
+// QueueStatsProvider exposes queue health for Prometheus scrape-time gauges.
+type QueueStatsProvider interface {
+	QueueStats(ctx context.Context) (QueueStats, error)
+}
+
 // EventRepository is the full persistence port. Concrete adapters implement all of it,
 // while each application service depends only on the narrow interface it actually uses.
 type EventRepository interface {
@@ -60,4 +78,7 @@ type EventRepository interface {
 	TaskReplayer
 	EventReader
 	ReadinessChecker
+	TaskSignal
+	TaskAvailabilityPublisher
+	QueueStatsProvider
 }

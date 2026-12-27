@@ -21,20 +21,24 @@ type ReceiverConfig struct {
 
 // ReceiverService verifies, deduplicates, and atomically ingests webhooks.
 type ReceiverService struct {
-	repo   ports.EventIngestor
-	tracer ports.Tracer
-	clock  ports.Clock
-	ids    ports.IDGenerator
-	cfg    ReceiverConfig
+	repo    ports.EventIngestor
+	tracer  ports.Tracer
+	metrics ports.Metrics
+	clock   ports.Clock
+	ids     ports.IDGenerator
+	cfg     ReceiverConfig
 }
 
 // NewReceiverService validates dependencies and policy, then constructs the service.
-func NewReceiverService(repo ports.EventIngestor, tracer ports.Tracer, clock ports.Clock, ids ports.IDGenerator, cfg ReceiverConfig) (*ReceiverService, error) {
+func NewReceiverService(repo ports.EventIngestor, tracer ports.Tracer, metrics ports.Metrics, clock ports.Clock, ids ports.IDGenerator, cfg ReceiverConfig) (*ReceiverService, error) {
 	if repo == nil {
 		return nil, errors.New("receiver: event ingestor is required")
 	}
 	if tracer == nil {
 		return nil, errors.New("receiver: tracer is required")
+	}
+	if metrics == nil {
+		return nil, errors.New("receiver: metrics are required")
 	}
 	if clock == nil {
 		return nil, errors.New("receiver: clock is required")
@@ -56,7 +60,7 @@ func NewReceiverService(repo ports.EventIngestor, tracer ports.Tracer, clock por
 	if cfg.MaxAttempts <= 0 {
 		cfg.MaxAttempts = domain.DefaultMaxAttempts
 	}
-	return &ReceiverService{repo: repo, tracer: tracer, clock: clock, ids: ids, cfg: cfg}, nil
+	return &ReceiverService{repo: repo, tracer: tracer, metrics: metrics, clock: clock, ids: ids, cfg: cfg}, nil
 }
 
 // ReceiveInput is a raw webhook as received by the HTTP adapter.
@@ -122,6 +126,7 @@ func (s *ReceiverService) Receive(ctx context.Context, in ReceiveInput) (Receive
 
 	switch outcome.Result {
 	case domain.IngestCreated:
+		s.metrics.ObserveIngest(string(provider), domain.IngestCreated)
 		end := s.clock.Now().UTC()
 		if end.Before(start) {
 			end = start
@@ -144,10 +149,12 @@ func (s *ReceiverService) Receive(ctx context.Context, in ReceiveInput) (Receive
 		return ReceiveResult{EventID: event.ID, TraceID: event.TraceID}, nil
 
 	case domain.IngestDuplicate:
+		s.metrics.ObserveIngest(string(provider), domain.IngestDuplicate)
 		// No new span: the original trace already has a root span for this event.
 		return ReceiveResult{Duplicate: true, EventID: outcome.Event.ID, TraceID: outcome.Event.TraceID}, nil
 
 	case domain.IngestHashConflict:
+		s.metrics.ObserveIngest(string(provider), domain.IngestHashConflict)
 		return ReceiveResult{}, domain.ErrHashConflict
 
 	default:

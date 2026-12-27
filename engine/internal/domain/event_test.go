@@ -206,6 +206,22 @@ func TestIdentifierValidation(t *testing.T) {
 	}
 }
 
+func TestFormatTraceparent(t *testing.T) {
+	trace := strings.Repeat("ab", 16)
+	span := strings.Repeat("cd", 8)
+	if got, want := FormatTraceparent(trace, span, true), "00-"+trace+"-"+span+"-01"; got != want {
+		t.Fatalf("FormatTraceparent sampled = %q, want %q", got, want)
+	}
+	if got, want := FormatTraceparent(trace, span, false), "00-"+trace+"-"+span+"-00"; got != want {
+		t.Fatalf("FormatTraceparent unsampled = %q, want %q", got, want)
+	}
+	for _, pair := range [][2]string{{"bad", span}, {trace, "bad"}, {"", span}} {
+		if got := FormatTraceparent(pair[0], pair[1], true); got != "" {
+			t.Fatalf("FormatTraceparent(%q, %q) = %q, want empty", pair[0], pair[1], got)
+		}
+	}
+}
+
 func TestNewPendingTask(t *testing.T) {
 	now := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
 	task := NewPendingTask("task-1", "event-1", DeliveryTarget{Name: "orders-service", URL: "http://orders-service:8000/fulfill-order"}, now, 0)

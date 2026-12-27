@@ -1,0 +1,326 @@
+openapi: 3.0.3
+info:
+  title: Distributed Webhook & Payment Retry Engine API
+  version: 1.1.0
+  description: |
+    Webhook ingestion, inspection, and optimistic replay API for the webhook-engine.
+
+    All error responses use the compact JSON contract `{"error":"message"}` required by
+    the project brief. Ingestion is authenticated by the provider's raw-body HMAC
+    signature; admin endpoints are intended for an internal network (add OIDC/mTLS in a
+    production deployment).
+
+    Prometheus metrics are served on a separate internal-only listener
+    (default `:9091/metrics`), not on this API port.
+servers:
+  - url: http://localhost:8090
+    description: Local nginx edge (rate limit 20 r/s, burst 40)
+  - url: http://webhook-api:8080
+    description: Internal Compose service
+tags:
+  - name: webhooks
+  - name: admin
+  - name: operations
+paths:
+  /webhooks/{provider}:
+    post:
+      tags: [webhooks]
+      summary: Verify, deduplicate, and atomically fan out a provider webhook
+      description: |
+        Verifies the raw-body HMAC signature, fingerprints the exact raw bytes with
+        SHA-256, and in one PostgreSQL transaction inserts the event and one delivery
+        task per target (`orders-service`, `ledger-service`). The root `webhook.receive`
+        span is emitted only for newly created events. Idle workers are woken with
+        `pg_notify`; polling remains the durable fallback.
+
+        Decision table for an existing `(provider, provider_event_id)`:
+        - same payload hash: `200 duplicate_ignored` with the original IDs, no new tasks/spans;
+        - different payload hash: `422` with the brief's exact message.
+      parameters:
+        - name: provider
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [paystack, stripe]
+        - name: X-Paystack-Signature
+          in: header
+          required: false
+          description: Required for paystack; hex HMAC-SHA512 of the raw body.
+          schema: {type: string}
+        - name: X-Signature
+          in: header
+          required: false
+          description: Required for stripe; hex HMAC-SHA256, optional `sha256=` prefix.
+          schema: {type: string}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        "202":
+          description: New event accepted and tasks committed.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [event_id, trace_id]
+                properties:
+                  event_id: {type: string, format: uuid}
+                  trace_id: {type: string, pattern: "^[0-9a-f]{32}$"}
+        "200":
+          description: Identical retry for an already accepted event.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, event_id, trace_id]
+                properties:
+                  status: {type: string, enum: [duplicate_ignored]}
+                  event_id: {type: string, format: uuid}
+                  trace_id: {type: string, pattern: "^[0-9a-f]{32}$"}
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          description: Invalid or missing HMAC signature.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "404":
+          $ref: "#/components/responses/Error"
+        "413":
+          $ref: "#/components/responses/Error"
+        "422":
+          description: Provider event ID reused with different raw bytes.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+              example: {error: idempotency key reused with different payload}
+        "429":
+          description: nginx rate limit exceeded (20 r/s, burst 40, JSON body, Retry-After 1).
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "500":
+          $ref: "#/components/responses/Error"
+  /api/events:
+    get:
+      tags: [admin]
+      summary: List recent events with their delivery tasks
+      parameters:
+        - name: limit
+          in: query
+          description: Omitted or 0 uses the default 20; values above 100 are clamped.
+          schema: {type: integer, minimum: 0, maximum: 100, default: 20}
+      responses:
+        "200":
+          description: Newest events first.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [events]
+                properties:
+                  events:
+                    type: array
+                    items: {$ref: "#/components/schemas/EventWithTasks"}
+        "400": {$ref: "#/components/responses/Error"}
+  /api/events/{id}:
+    get:
+      tags: [admin]
+      summary: Get one event with tasks and immutable delivery attempt audit rows
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+      responses:
+        "200":
+          description: Event detail.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [event, delivery_tasks, delivery_attempts]
+                properties:
+                  event: {$ref: "#/components/schemas/Event"}
+                  delivery_tasks:
+                    type: array
+                    items: {$ref: "#/components/schemas/Task"}
+                  delivery_attempts:
+                    type: array
+                    items: {$ref: "#/components/schemas/Attempt"}
+        "400": {$ref: "#/components/responses/Error"}
+        "404": {$ref: "#/components/responses/Error"}
+  /api/tasks/{task_id}/replay:
+    post:
+      tags: [admin]
+      summary: Optimistically replay one task
+      description: |
+        Atomically resets the task to `pending`, `attempt_count=0`, bumps `version`, and
+        schedules it immediately when the supplied version matches. A stale version
+        returns `409 version conflict`; a missing task returns `404`. A successful replay
+        emits `pg_notify` for idle workers.
+      parameters:
+        - name: task_id
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/ReplayRequest"}
+      responses:
+        "200":
+          description: Replayed task.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [task]
+                properties:
+                  task: {$ref: "#/components/schemas/Task"}
+        "400": {$ref: "#/components/responses/Error"}
+        "404": {$ref: "#/components/responses/Error"}
+        "409":
+          description: The task exists but its version differs.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+              example: {error: version conflict}
+  /health:
+    get:
+      tags: [operations]
+      summary: Liveness probe
+      responses:
+        "200":
+          description: Process is alive.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties: {status: {type: string, enum: [ok]}}
+  /ready:
+    get:
+      tags: [operations]
+      summary: Readiness probe (pings PostgreSQL)
+      responses:
+        "200":
+          description: Store is reachable.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties: {status: {type: string, enum: [ready]}}
+        "503": {$ref: "#/components/responses/Error"}
+  /openapi.yaml:
+    get:
+      tags: [operations]
+      summary: This OpenAPI document
+      responses:
+        "200":
+          description: OpenAPI YAML.
+          content:
+            application/yaml:
+              schema: {type: string}
+components:
+  responses:
+    Error:
+      description: Error response.
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error: {type: string}
+    ReplayRequest:
+      type: object
+      required: [version]
+      properties:
+        version: {type: integer, minimum: 1}
+    Event:
+      type: object
+      required:
+        - id
+        - provider
+        - provider_event_id
+        - event_type
+        - payload
+        - payload_hash
+        - trace_id
+        - root_span_id
+        - received_at
+      properties:
+        id: {type: string, format: uuid}
+        provider: {type: string, enum: [paystack, stripe]}
+        provider_event_id: {type: string}
+        event_type: {type: string}
+        payload: {type: object, additionalProperties: true}
+        payload_hash: {type: string, pattern: "^[0-9a-f]{64}$"}
+        trace_id: {type: string, pattern: "^[0-9a-f]{32}$"}
+        root_span_id: {type: string, pattern: "^[0-9a-f]{16}$"}
+        received_at: {type: string, format: date-time}
+    Task:
+      type: object
+      required:
+        - id
+        - event_id
+        - target_name
+        - target_url
+        - status
+        - attempt_count
+        - max_attempts
+        - version
+        - next_attempt_at
+        - updated_at
+      properties:
+        id: {type: string, format: uuid}
+        event_id: {type: string, format: uuid}
+        target_name: {type: string}
+        target_url: {type: string, format: uri}
+        status:
+          type: string
+          enum: [pending, processing, succeeded, retrying, dead_letter]
+        attempt_count: {type: integer, minimum: 0}
+        max_attempts: {type: integer, minimum: 1}
+        version: {type: integer, minimum: 1}
+        next_attempt_at: {type: string, format: date-time}
+        locked_until: {type: string, format: date-time, nullable: true}
+        last_error: {type: string, nullable: true}
+        updated_at: {type: string, format: date-time}
+    Attempt:
+      type: object
+      required:
+        - id
+        - task_id
+        - attempt_number
+        - worker_id
+        - span_id
+        - duration_ms
+        - created_at
+      properties:
+        id: {type: string, format: uuid}
+        task_id: {type: string, format: uuid}
+        attempt_number: {type: integer, minimum: 1}
+        worker_id: {type: string}
+        span_id: {type: string, pattern: "^[0-9a-f]{16}$"}
+        http_status: {type: integer, nullable: true}
+        duration_ms: {type: integer, minimum: 0}
+        error_message: {type: string, nullable: true}
+        created_at: {type: string, format: date-time}
+    EventWithTasks:
+      allOf:
+        - $ref: "#/components/schemas/Event"
+        - type: object
+          required: [delivery_tasks]
+          properties:
+            delivery_tasks:
+              type: array
+              items: {$ref: "#/components/schemas/Task"}

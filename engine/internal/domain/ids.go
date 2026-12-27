@@ -49,3 +49,17 @@ func isHexByte(c byte) bool {
 
 // NormalizeUUID lowercases a canonical UUID string.
 func NormalizeUUID(s string) string { return strings.ToLower(s) }
+
+// FormatTraceparent builds a W3C Trace Context header value from a trace ID and parent
+// span ID. It returns "" when either ID is malformed so callers never emit invalid trace
+// context. The sampled flag is encoded in the low bit of trace-flags.
+func FormatTraceparent(traceID, parentSpanID string, sampled bool) string {
+	if !ValidTraceID(traceID) || !ValidSpanID(parentSpanID) {
+		return ""
+	}
+	flags := "00"
+	if sampled {
+		flags = "01"
+	}
+	return "00-" + traceID + "-" + parentSpanID + "-" + flags
+}

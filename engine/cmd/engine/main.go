@@ -26,6 +26,7 @@ import (
 
 	"webhook-engine/internal/adapters/httpapi"
 	"webhook-engine/internal/adapters/httpdelivery"
+	"webhook-engine/internal/adapters/metrics"
 	"webhook-engine/internal/adapters/postgres"
 	"webhook-engine/internal/adapters/system"
 	"webhook-engine/internal/adapters/traced"
@@ -118,10 +119,19 @@ func runAPI(args []string) error {
 	}
 	defer closeTracer(tracer, logger)
 
+	promMetrics := metrics.New("webhook-api")
+	promMetrics.RegisterQueueStats(repo)
+	promMetrics.RegisterTracedDropped(tracer.Dropped)
+	go func() {
+		if err := metrics.Serve(ctx, cfg.MetricsAddr, promMetrics.Handler(), logger); err != nil {
+			logger.Error("metrics server failed", "error", err)
+		}
+	}()
+
 	clock := system.Clock{}
 	ids := system.IDs{}
 
-	receiver, err := app.NewReceiverService(repo, tracer, clock, ids, app.ReceiverConfig{
+	receiver, err := app.NewReceiverService(repo, tracer, promMetrics, clock, ids, app.ReceiverConfig{
 		WebhookSecret: cfg.WebhookSecret,
 		Targets: []domain.DeliveryTarget{
 			{Name: "orders-service", URL: cfg.OrdersTargetURL},
@@ -146,6 +156,7 @@ func runAPI(args []string) error {
 		Replayer:  replayer,
 		Inspector: inspector,
 		Readiness: repo,
+		Metrics:   promMetrics,
 		Logger:    logger,
 	}, httpapi.Config{})
 	if err != nil {
@@ -165,6 +176,7 @@ func runAPI(args []string) error {
 	go func() {
 		logger.Info("api listening",
 			"addr", cfg.HTTPAddr,
+			"metrics_addr", cfg.MetricsAddr,
 			"orders_target", cfg.OrdersTargetURL,
 			"ledger_target", cfg.LedgerTargetURL,
 			"max_attempts", cfg.MaxAttempts,
@@ -233,20 +245,33 @@ func runWorker(args []string) error {
 		return err
 	}
 
+	promMetrics := metrics.New("webhook-worker")
+	promMetrics.RegisterQueueStats(repo)
+	promMetrics.RegisterTracedDropped(tracer.Dropped)
+	go func() {
+		if err := metrics.Serve(ctx, cfg.MetricsAddr, promMetrics.Handler(), logger); err != nil {
+			logger.Error("metrics server failed", "error", err)
+		}
+	}()
+
 	worker, err := app.NewDispatcherWorker(
 		repo,
 		deliverer,
 		tracer,
+		promMetrics,
+		repo,
 		system.Clock{},
 		system.IDs{},
 		system.Jitter{},
 		logger,
 		app.WorkerConfig{
-			WorkerID:     cfg.WorkerID,
-			BatchSize:    cfg.BatchSize,
-			PollInterval: cfg.PollInterval,
-			Lease:        cfg.Lease,
-			TaskTimeout:  cfg.TaskTimeout,
+			WorkerID:                cfg.WorkerID,
+			BatchSize:               cfg.BatchSize,
+			PollInterval:            cfg.PollInterval,
+			Lease:                   cfg.Lease,
+			TaskTimeout:             cfg.TaskTimeout,
+			CircuitFailureThreshold: cfg.CircuitFailureThreshold,
+			CircuitCooldown:         cfg.CircuitCooldown,
 		},
 	)
 	if err != nil {

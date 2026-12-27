@@ -46,16 +46,24 @@ func (h *Handler) logRequests(next http.Handler) http.Handler {
 		start := time.Now()
 		rec := &statusRecorder{ResponseWriter: w}
 		next.ServeHTTP(rec, r)
+		elapsed := time.Since(start)
 		status := rec.status
 		if status == 0 {
 			status = http.StatusOK
+		}
+		if h.metrics != nil {
+			route := r.Pattern
+			if route == "" || route == "/" {
+				route = "unmatched" // catch-all 404/405 bucket keeps cardinality bounded
+			}
+			h.metrics.ObserveHTTPRequest(r.Method, route, status, elapsed)
 		}
 		h.logger.Info("http request",
 			"method", r.Method,
 			"path", r.URL.Path,
 			"status", status,
 			"bytes", rec.bytes,
-			"duration_ms", float64(time.Since(start).Microseconds())/1000.0,
+			"duration_ms", float64(elapsed.Microseconds())/1000.0,
 			"remote_ip", clientIP(r),
 			"user_agent", r.UserAgent(),
 		)

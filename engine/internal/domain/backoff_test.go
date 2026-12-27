@@ -35,6 +35,42 @@ func TestBackoffDelay(t *testing.T) {
 	}
 }
 
+func TestNextDelayAndFailureClassification(t *testing.T) {
+	if got := NextDelay(2, 100*time.Millisecond, 0); got != 4100*time.Millisecond {
+		t.Fatalf("NextDelay without Retry-After = %v, want 4.1s", got)
+	}
+	if got := NextDelay(2, time.Second, 3*time.Second); got != 3*time.Second {
+		t.Fatalf("NextDelay honors Retry-After: %v", got)
+	}
+	if got := NextDelay(1, 0, 24*time.Hour); got != MaxRetryAfter {
+		t.Fatalf("NextDelay cap = %v, want %v", got, MaxRetryAfter)
+	}
+	if got := NextDelay(1, 0, -time.Second); got != 2*time.Second {
+		t.Fatalf("negative Retry-After should fall back to backoff, got %v", got)
+	}
+
+	retryable := []int{408, 429, 500, 502, 503, 504, 599}
+	for _, code := range retryable {
+		if !IsRetryableHTTPStatus(code) {
+			t.Fatalf("IsRetryableHTTPStatus(%d) = false, want true", code)
+		}
+	}
+	for _, code := range []int{301, 400, 401, 403, 404, 409, 422, 425} {
+		if IsRetryableHTTPStatus(code) {
+			t.Fatalf("IsRetryableHTTPStatus(%d) = true, want false", code)
+		}
+	}
+	if got := FailureStatusFor(1, 5, false); got != StatusDeadLetter {
+		t.Fatalf("permanent failure should dead-letter immediately, got %s", got)
+	}
+	if got := FailureStatusFor(1, 5, true); got != StatusRetrying {
+		t.Fatalf("transient failure should retry, got %s", got)
+	}
+	if got := FailureStatusFor(5, 5, true); got != StatusDeadLetter {
+		t.Fatalf("exhausted transient failure should dead-letter, got %s", got)
+	}
+}
+
 func TestBackoffDelaySequenceMatchesBrief(t *testing.T) {
 	// Failing attempts 1..4 schedule retries after 2, 4, 8, 16 seconds (plus jitter);
 	// attempt 5 exhausts DefaultMaxAttempts and dead-letters instead.

@@ -12,8 +12,11 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
+	"webhook-engine/internal/domain"
 	"webhook-engine/internal/ports"
 )
 
@@ -78,6 +81,11 @@ func (c *Client) Deliver(ctx context.Context, req ports.DeliveryRequest) (ports.
 	httpReq.Header.Set("X-Trace-Id", req.TraceID)
 	httpReq.Header.Set("X-Parent-Span-Id", req.ParentSpanID)
 	httpReq.Header.Set("X-Idempotency-Key", req.IdempotencyKey)
+	// W3C Trace Context alongside the brief's headers so standard OTel/W3C services join
+	// the same trace. Invalid IDs are omitted rather than emitting a malformed header.
+	if traceparent := domain.FormatTraceparent(req.TraceID, req.ParentSpanID, true); traceparent != "" {
+		httpReq.Header.Set("Traceparent", traceparent)
+	}
 	// Helpful context for targets and for debugging; harmless extras.
 	if req.EventID != "" {
 		httpReq.Header.Set("X-Event-Id", req.EventID)
@@ -101,5 +109,31 @@ func (c *Client) Deliver(ctx context.Context, req ports.DeliveryRequest) (ports.
 		// A partial body is still useful for error messages.
 		_ = readErr
 	}
-	return ports.DeliveryResponse{StatusCode: resp.StatusCode, Body: string(body)}, nil
+	return ports.DeliveryResponse{
+		StatusCode: resp.StatusCode,
+		Body:       string(body),
+		RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()),
+	}, nil
+}
+
+// parseRetryAfter supports both RFC 9110 forms: delta-seconds and HTTP-date.
+// Invalid, zero/negative, or already-past values return 0 so the worker falls back to
+// exponential backoff. The application layer caps large hints via domain.NextDelay.
+func parseRetryAfter(value string, now time.Time) time.Duration {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0
+	}
+	if seconds, err := strconv.Atoi(value); err == nil {
+		if seconds <= 0 {
+			return 0
+		}
+		return time.Duration(seconds) * time.Second
+	}
+	if when, err := http.ParseTime(value); err == nil {
+		if delay := when.Sub(now); delay > 0 {
+			return delay
+		}
+	}
+	return 0
 }

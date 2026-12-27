@@ -42,6 +42,10 @@ type (
 	Readiness interface {
 		Ping(ctx context.Context) error
 	}
+	// Metrics is optional so unit tests can omit Prometheus instrumentation.
+	Metrics interface {
+		ObserveHTTPRequest(method, route string, status int, duration time.Duration)
+	}
 )
 
 // Deps are the handler's collaborators.
@@ -50,6 +54,7 @@ type Deps struct {
 	Replayer  Replayer
 	Inspector Inspector
 	Readiness Readiness
+	Metrics   Metrics
 	Logger    *slog.Logger
 }
 
@@ -65,6 +70,7 @@ type Handler struct {
 	replayer     Replayer
 	inspector    Inspector
 	readiness    Readiness
+	metrics      Metrics
 	logger       *slog.Logger
 	maxBodyBytes int64
 	readyTimeout time.Duration
@@ -95,6 +101,7 @@ func New(deps Deps, cfg Config) (*Handler, error) {
 		replayer:     deps.Replayer,
 		inspector:    deps.Inspector,
 		readiness:    deps.Readiness,
+		metrics:      deps.Metrics,
 		logger:       deps.Logger,
 		maxBodyBytes: cfg.MaxBodyBytes,
 		readyTimeout: cfg.ReadyTimeout,
@@ -112,6 +119,7 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("GET /api/events", h.listEvents)
 	mux.HandleFunc("GET /api/events/{id}", h.getEvent)
 	mux.HandleFunc("POST /api/tasks/{task_id}/replay", h.replayTask)
+	mux.HandleFunc("GET /openapi.yaml", h.openapiSpec)
 
 	// Method-less twins turn the mux's built-in plain-text 405 into our JSON contract.
 	mux.HandleFunc("/webhooks/{provider}", h.methodNotAllowed)
@@ -120,6 +128,7 @@ func (h *Handler) Routes() http.Handler {
 	mux.HandleFunc("/api/events", h.methodNotAllowed)
 	mux.HandleFunc("/api/events/{id}", h.methodNotAllowed)
 	mux.HandleFunc("/api/tasks/{task_id}/replay", h.methodNotAllowed)
+	mux.HandleFunc("/openapi.yaml", h.methodNotAllowed)
 
 	// Catch-all: unknown paths get a JSON 404 instead of the mux's text body.
 	mux.HandleFunc("/", h.notFound)

@@ -10,10 +10,11 @@ import (
 func setEnv(t *testing.T, overrides map[string]string) {
 	t.Helper()
 	keys := []string{
-		"HTTP_ADDR", "DATABASE_URL", "DB_MAX_CONNS", "WEBHOOK_SECRET", "TRACED_URL",
+		"HTTP_ADDR", "METRICS_ADDR", "DATABASE_URL", "DB_MAX_CONNS", "WEBHOOK_SECRET", "TRACED_URL",
 		"TRACED_API_KEY", "ORDERS_TARGET_URL", "LEDGER_TARGET_URL", "TARGET_HTTP_TIMEOUT",
 		"MAX_ATTEMPTS", "SHUTDOWN_TIMEOUT", "WORKER_ID", "WORKER_BATCH_SIZE",
 		"WORKER_POLL_INTERVAL", "WORKER_LEASE", "WORKER_TASK_TIMEOUT",
+		"CIRCUIT_FAILURE_THRESHOLD", "CIRCUIT_COOLDOWN",
 	}
 	for _, k := range keys {
 		t.Setenv(k, "")
@@ -48,6 +49,9 @@ func TestLoadAPIDefaults(t *testing.T) {
 	}
 	if cfg.TracedAPIKey != "" {
 		t.Fatalf("TRACED_API_KEY default = %q, want empty", cfg.TracedAPIKey)
+	}
+	if cfg.MetricsAddr != DefaultMetricsAddr {
+		t.Fatalf("METRICS_ADDR default = %q, want %q", cfg.MetricsAddr, DefaultMetricsAddr)
 	}
 }
 
@@ -139,6 +143,12 @@ func TestLoadWorkerDefaults(t *testing.T) {
 	if cfg.Lease != 30*time.Second || cfg.TaskTimeout != 20*time.Second || cfg.TargetHTTPTimeout != 5*time.Second {
 		t.Fatalf("unexpected worker timing defaults: %+v", cfg)
 	}
+	if cfg.CircuitFailureThreshold != 5 || cfg.CircuitCooldown != 10*time.Second {
+		t.Fatalf("unexpected circuit breaker defaults: threshold=%d cooldown=%v", cfg.CircuitFailureThreshold, cfg.CircuitCooldown)
+	}
+	if cfg.MetricsAddr != DefaultMetricsAddr {
+		t.Fatalf("METRICS_ADDR default = %q, want %q", cfg.MetricsAddr, DefaultMetricsAddr)
+	}
 }
 
 func TestLoadWorkerTimingInvariant(t *testing.T) {
@@ -157,6 +167,8 @@ func TestLoadWorkerTimingInvariant(t *testing.T) {
 		{"poll zero", func(m map[string]string) { m["WORKER_POLL_INTERVAL"] = "0s" }, "WORKER_POLL_INTERVAL must be positive"},
 		{"bad trace url", func(m map[string]string) { m["TRACED_URL"] = "not a url" }, "TRACED_URL must be an absolute"},
 		{"missing database", func(m map[string]string) { delete(m, "DATABASE_URL") }, "DATABASE_URL is required"},
+		{"circuit threshold zero", func(m map[string]string) { m["CIRCUIT_FAILURE_THRESHOLD"] = "0" }, "CIRCUIT_FAILURE_THRESHOLD must be at least 1"},
+		{"circuit cooldown zero", func(m map[string]string) { m["CIRCUIT_COOLDOWN"] = "0s" }, "CIRCUIT_COOLDOWN must be positive"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -16,10 +16,14 @@ import (
 // Defaults shared by public env vars. They match docs/init_doc.md and .env.example.
 const (
 	DefaultHTTPAddr          = ":8080"
+	DefaultMetricsAddr       = ":9091"
 	DefaultDBMaxConns        = 10
 	DefaultTargetHTTPTimeout = 5 * time.Second
 	DefaultMaxAttempts       = 5
 	DefaultShutdownTimeout   = 10 * time.Second
+
+	DefaultCircuitFailureThreshold = 5
+	DefaultCircuitCooldown         = 10 * time.Second
 
 	DefaultOrdersTargetURL = "http://orders-service:8000/fulfill-order"
 	DefaultLedgerTargetURL = "http://ledger-service:8000/credit-wallet"
@@ -37,6 +41,7 @@ const (
 // API holds the validated configuration of the `api` subcommand.
 type API struct {
 	HTTPAddr          string
+	MetricsAddr       string
 	DatabaseURL       string
 	DBMaxConns        int32
 	WebhookSecret     string
@@ -51,16 +56,19 @@ type API struct {
 
 // Worker holds the validated configuration of the `worker` subcommand.
 type Worker struct {
-	DatabaseURL       string
-	DBMaxConns        int32
-	WorkerID          string
-	TracedURL         string
-	TracedAPIKey      string
-	BatchSize         int
-	PollInterval      time.Duration
-	Lease             time.Duration
-	TaskTimeout       time.Duration
-	TargetHTTPTimeout time.Duration
+	DatabaseURL             string
+	DBMaxConns              int32
+	WorkerID                string
+	MetricsAddr             string
+	TracedURL               string
+	TracedAPIKey            string
+	BatchSize               int
+	PollInterval            time.Duration
+	Lease                   time.Duration
+	TaskTimeout             time.Duration
+	TargetHTTPTimeout       time.Duration
+	CircuitFailureThreshold int
+	CircuitCooldown         time.Duration
 }
 
 // Migrate holds the validated configuration of the `migrate` subcommand.
@@ -74,6 +82,7 @@ func LoadAPI() (API, error) {
 	var problems []string
 	cfg := API{
 		HTTPAddr:          envString("HTTP_ADDR", DefaultHTTPAddr),
+		MetricsAddr:       envString("METRICS_ADDR", DefaultMetricsAddr),
 		DatabaseURL:       strings.TrimSpace(os.Getenv("DATABASE_URL")),
 		WebhookSecret:     os.Getenv("WEBHOOK_SECRET"),
 		TracedURL:         strings.TrimSpace(os.Getenv("TRACED_URL")),
@@ -120,16 +129,19 @@ func LoadAPI() (API, error) {
 func LoadWorker() (Worker, error) {
 	var problems []string
 	cfg := Worker{
-		DatabaseURL:       strings.TrimSpace(os.Getenv("DATABASE_URL")),
-		DBMaxConns:        int32(envInt("DB_MAX_CONNS", DefaultDBMaxConns, &problems)),
-		WorkerID:          workerID(),
-		TracedURL:         strings.TrimSpace(os.Getenv("TRACED_URL")),
-		TracedAPIKey:      strings.TrimSpace(os.Getenv("TRACED_API_KEY")),
-		BatchSize:         envInt("WORKER_BATCH_SIZE", DefaultWorkerBatchSize, &problems),
-		PollInterval:      envDuration("WORKER_POLL_INTERVAL", DefaultWorkerPollInterval, &problems),
-		Lease:             envDuration("WORKER_LEASE", DefaultWorkerLease, &problems),
-		TaskTimeout:       envDuration("WORKER_TASK_TIMEOUT", DefaultWorkerTaskTimeout, &problems),
-		TargetHTTPTimeout: envDuration("TARGET_HTTP_TIMEOUT", DefaultTargetHTTPTimeout, &problems),
+		DatabaseURL:             strings.TrimSpace(os.Getenv("DATABASE_URL")),
+		DBMaxConns:              int32(envInt("DB_MAX_CONNS", DefaultDBMaxConns, &problems)),
+		WorkerID:                workerID(),
+		MetricsAddr:             envString("METRICS_ADDR", DefaultMetricsAddr),
+		TracedURL:               strings.TrimSpace(os.Getenv("TRACED_URL")),
+		TracedAPIKey:            strings.TrimSpace(os.Getenv("TRACED_API_KEY")),
+		BatchSize:               envInt("WORKER_BATCH_SIZE", DefaultWorkerBatchSize, &problems),
+		PollInterval:            envDuration("WORKER_POLL_INTERVAL", DefaultWorkerPollInterval, &problems),
+		Lease:                   envDuration("WORKER_LEASE", DefaultWorkerLease, &problems),
+		TaskTimeout:             envDuration("WORKER_TASK_TIMEOUT", DefaultWorkerTaskTimeout, &problems),
+		TargetHTTPTimeout:       envDuration("TARGET_HTTP_TIMEOUT", DefaultTargetHTTPTimeout, &problems),
+		CircuitFailureThreshold: envInt("CIRCUIT_FAILURE_THRESHOLD", DefaultCircuitFailureThreshold, &problems),
+		CircuitCooldown:         envDuration("CIRCUIT_COOLDOWN", DefaultCircuitCooldown, &problems),
 	}
 
 	if cfg.DatabaseURL == "" {
@@ -156,6 +168,12 @@ func LoadWorker() (Worker, error) {
 	}
 	if cfg.TargetHTTPTimeout <= 0 {
 		problems = append(problems, "TARGET_HTTP_TIMEOUT must be positive")
+	}
+	if cfg.CircuitFailureThreshold < 1 {
+		problems = append(problems, "CIRCUIT_FAILURE_THRESHOLD must be at least 1")
+	}
+	if cfg.CircuitCooldown <= 0 {
+		problems = append(problems, "CIRCUIT_COOLDOWN must be positive")
 	}
 	// The central timing invariant: one HTTP attempt must finish well inside the task
 	// timeout, and the whole task (delivery + record) must finish inside the lease, so a

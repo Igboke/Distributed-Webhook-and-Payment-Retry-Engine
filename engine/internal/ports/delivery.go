@@ -1,6 +1,9 @@
 package ports
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 // DeliveryRequest is everything needed to POST one event payload to one downstream target.
 type DeliveryRequest struct {
@@ -19,9 +22,11 @@ type DeliveryRequest struct {
 
 // DeliveryResponse is the downstream's HTTP response. StatusCode is zero only if the
 // request never produced a response (in which case Deliver returns a non-nil error).
+// RetryAfter is the parsed downstream Retry-After hint (0 when absent/invalid/past).
 type DeliveryResponse struct {
 	StatusCode int
 	Body       string
+	RetryAfter time.Duration
 }
 
 // TargetDeliverer performs one HTTP delivery attempt. Non-2xx responses are returned as
