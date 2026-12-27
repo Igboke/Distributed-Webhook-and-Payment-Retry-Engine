@@ -1,0 +1,4 @@
+bin/
+engine
+*.test
+coverage.out

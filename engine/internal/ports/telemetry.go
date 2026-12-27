@@ -12,7 +12,8 @@ type Tracer interface {
 	Record(span domain.Span)
 }
 
-// NoopTracer is used when TRACED_URL is empty or in tests that do not care about spans.
+// NoopTracer discards spans. It is available for tests (and any future config switch
+// that wants to run without a Traced instance).
 type NoopTracer struct{}
 
 // Record satisfies Tracer.
