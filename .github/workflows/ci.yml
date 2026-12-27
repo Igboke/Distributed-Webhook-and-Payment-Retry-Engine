@@ -54,7 +54,7 @@ jobs:
         env:
           TEST_DATABASE_URL: ${{ env.POSTGRES_TEST_URL }}
       - name: Upload engine coverage
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: engine-coverage
           path: engine/coverage.out
