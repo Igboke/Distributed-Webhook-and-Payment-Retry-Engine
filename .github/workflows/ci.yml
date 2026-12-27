@@ -185,7 +185,8 @@ jobs:
           python -m pip install --upgrade pip pip-audit
           pip-audit -r services/orders-service/requirements.txt -r services/ledger-service/requirements.txt
       - name: Trivy filesystem scan (report)
-        uses: aquasecurity/trivy-action@0.30.0
+        # Pinned to the v0.36.0 commit (tags are v-prefixed; 0.30.0 never existed as a tag).
+        uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8
         with:
           scan-type: fs
           scan-ref: .
