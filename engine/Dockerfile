@@ -4,7 +4,7 @@
 # healthcheck subcommands). Official pinned base images; runtime is minimal, runs as a
 # non-root user, and contains only CA certificates + the static binary.
 
-FROM golang:1.26-alpine AS build
+FROM golang:1.27-alpine AS build
 WORKDIR /src
 
 # Dependencies are cached separately from the source so code edits rebuild quickly.
