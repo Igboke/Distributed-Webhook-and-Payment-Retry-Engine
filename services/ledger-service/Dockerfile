@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # Official Python base image, pinned by minor line; replace with a digest in production
 # supply chains if you require bit-for-bit reproducibility.
-FROM python:3.12-slim-bookworm
+FROM python:3.15-slim-bookworm
 
 ARG VERSION=dev
 ARG VCS_REF=unknown
